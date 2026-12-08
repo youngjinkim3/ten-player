@@ -214,6 +214,7 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
   </div>
 
   <div id="status">회차를 불러오는 중입니다.</div>
+  <p id="note" style="font-size:12.5px;color:var(--dim);margin:-6px 2px 12px;line-height:1.5">SBS 가 내려받을 수 있게 열어둔 것은 최근 열흘치뿐입니다. 그 이전 회차는 저장은 안 되고 재생만 됩니다.</p>
   <main id="list"></main>
   <button id="more" disabled>더 보기</button>
 </div>
@@ -355,6 +356,7 @@ var total = 0, pages = 0, loaded = 0;
 var filter = "all", query = "";
 var cur = null, curURL = null;
 var queue = [], busy = null, aborter = null;
+var gone = {};            // SBS 가 저장본을 내린 회차
 var cfg = {auto:0, purge:false, rate:1};
 
 /* ---------- 도구 ---------- */
@@ -402,17 +404,19 @@ function apiPage(p){
   });
 }
 function norm(it){
-  var s3  = it.S3_FILE_URL || "";
-  var raw = s3 || it.FILE_URL || "";
+  var s3 = it.S3_FILE_URL || "";
+  var cdn = it.FILE_URL || "";
   return {
     id:     it.CLIP_ID || ((it.VOD_ID||"") + (it.PODCAST_ID||"")),
     date:   it.BROAD_DATE || "",
     title:  cleanTitle(it.CON_TITLE),
-    raw:    String(it.CON_TITLE||""),
     secs:   durToSec(it.DURATION),
-    url:    httpsify(raw),
+    // 재생: LGU+ CDN 이 전 회차를 들고 있다. CORS 가 없지만 <audio> 는 따지지 않는다.
+    url:    httpsify(cdn || s3),
+    // 내려받기: CORS 가 열린 S3 뿐이고, 여기엔 최근 열흘치만 남아 있다.
+    dlurl:  httpsify(s3),
     art:    httpsify(it.ITUNES_IMAGE || ""),
-    savable: !!s3                 // S3 쪽만 CORS 가 열려 있어 내려받을 수 있다
+    savable: !!s3
   };
 }
 
@@ -484,7 +488,7 @@ function render(){
     if(p.completed)       tags += '<span class="tag done">다 들음</span>';
     else if(pct >= 2)     tags += '<span class="tag">' + pct + "% 들음</span>";
     if(sv)                tags += '<span class="tag saved">저장 ' + fmtMB(sv.size) + "</span>";
-    else if(!e.savable)   tags += '<span class="tag stream">스트리밍 전용</span>';
+    else if(!e.savable)   tags += '<span class="tag stream">저장본 없음</span>';
 
     var dlBtn;
     if(busy === e.id)      dlBtn = '<button class="icon" data-stop="' + e.id + '" data-busy="1" aria-label="받기 멈추기"><span class="pct">0%</span></button>';
@@ -527,7 +531,7 @@ function pump(){
   busy = id; render();
 
   aborter = new AbortController();
-  fetch(e.url, {signal: aborter.signal}).then(function(r){
+  fetch(e.dlurl, {signal: aborter.signal}).then(function(r){
     if(!r.ok) throw new Error("HTTP " + r.status);
     var size = +(r.headers.get("content-length") || 0);
     if(!r.body){ return r.blob(); }
@@ -549,7 +553,14 @@ function pump(){
       saved[id] = {size: blob.size};
     });
   }).catch(function(err){
-    if(err.name !== "AbortError"){
+    if(err.name === "AbortError") return;
+    if(/40[34]/.test(err.message)){
+      // SBS 가 이 회차를 CORS 열린 서버에서 내렸다. 재생은 되지만 저장은 안 된다.
+      e.savable = false;
+      gone[e.id] = true;
+      $("#status").className = "";
+      $("#status").textContent = "“" + e.title + "” 은 SBS 서버에 저장본이 남아 있지 않습니다. 재생은 됩니다.";
+    } else {
       $("#status").className = "err";
       $("#status").textContent = "“" + e.title + "” 를 받지 못했습니다 (" + err.message + ").";
     }
