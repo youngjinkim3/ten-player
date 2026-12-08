@@ -1,0 +1,17 @@
+{
+  "name": "텐 다시듣기",
+  "short_name": "텐",
+  "description": "배성재의 텐 회차를 내려받아 오프라인으로 듣고, 어디까지 들었는지 기억합니다.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0f0e11",
+  "theme_color": "#0f0e11",
+  "lang": "ko",
+  "icons": [
+    { "src": "./icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "./icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "./icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
