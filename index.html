@@ -352,12 +352,33 @@ function openDB(){
     rq.onerror   = function(){ rej(rq.error); };
   });
 }
-function tx(store, mode){ return DB.transaction(store, mode).objectStore(store); }
-function idbGet(store, key){
+// 연결이 끊긴 뒤의 요청은 success 도 error 도 안 내고 멈춘 채 남는다. 그 약속을 기다리는
+// 쪽은 영영 못 깨어난다. 중단·오류·시간초과를 모두 받아 어떤 경우에도 결판을 낸다.
+function idbReq(store, mode, run){
   return new Promise(function(res){
-    try{ var r = tx(store,"readonly").get(key); r.onsuccess=function(){res(r.result||null)}; r.onerror=function(){res(null)}; }
-    catch(e){ res(null); }
+    var settled = false, timer = null;
+    function out(o, trouble){
+      if(settled) return;
+      settled = true;
+      if(timer) clearTimeout(timer);
+      if(trouble) reopenDB();
+      res(o);
+    }
+    // 저장본을 못 읽어도 스트리밍으로 틀면 되므로, 오래 기다리느니 일찍 포기한다.
+    timer = setTimeout(function(){ out({ok:false}, true); }, 3500);
+    try{
+      var t = DB.transaction(store, mode);
+      var r = run(t.objectStore(store));
+      r.onsuccess = function(){ out({ok:true, value:r.result}, false); };
+      r.onerror   = function(){ out({ok:false}, true); };
+      t.onabort   = function(){ out({ok:false}, true); };
+      t.onerror   = function(){ out({ok:false}, true); };
+    }catch(err){ out({ok:false}, true); }
   });
+}
+function idbGet(store, key){
+  return idbReq(store, "readonly", function(s){ return s.get(key); })
+    .then(function(o){ return o.ok ? (o.value || null) : null; });
 }
 // put() 이 떨어진 것만으로는 디스크에 남았다고 할 수 없다. 트랜잭션이 커밋될 때까지 기다린다.
 function idbPut(store, val){
@@ -400,16 +421,12 @@ function lsAll(){
   return out;
 }
 function idbDel(store, key){
-  return new Promise(function(res){
-    try{ var r = tx(store,"readwrite").delete(key); r.onsuccess=function(){res(true)}; r.onerror=function(){res(false)}; }
-    catch(e){ res(false); }
-  });
+  return idbReq(store, "readwrite", function(s){ return s.delete(key); })
+    .then(function(o){ return o.ok; });
 }
 function idbAll(store){
-  return new Promise(function(res){
-    try{ var r = tx(store,"readonly").getAll(); r.onsuccess=function(){res(r.result||[])}; r.onerror=function(){res([])}; }
-    catch(e){ res([]); }
-  });
+  return idbReq(store, "readonly", function(s){ return s.getAll(); })
+    .then(function(o){ return o.ok ? (o.value || []) : []; });
 }
 
 /* ---------- 상태 ---------- */
@@ -729,16 +746,31 @@ var audio = $("#audio");
 var seeking = false, lastSave = 0;
 var lastOkSave = 0, saveFailed = false;   // 디스크에 마지막으로 남긴 시각과 직전 쓰기 결과
 
+// 아직 안 떨어진 loadedmetadata 대기자. 안 떼어 내면 다음 회차에서 같이 깨어나
+// 엉뚱한 자리로 건너뛴다.
+var pendingMeta = null;
+function dropPendingMeta(){
+  if(!pendingMeta) return;
+  audio.removeEventListener("loadedmetadata", pendingMeta);
+  pendingMeta = null;
+}
+function playBlocked(){
+  $("#status").className = "err";
+  $("#status").textContent = "재생이 시작되지 않았습니다. 아래 재생바의 재생 단추를 한 번 더 눌러 주세요.";
+}
+
 function play(e){
   if(cur && cur.id === e.id){
-    if(audio.paused) audio.play().catch(function(){}); else audio.pause();
+    if(audio.paused) audio.play().catch(playBlocked); else audio.pause();
     return;
   }
   cur = e;
   $("#player").hidden = false;
   $("#pTitle").innerHTML = "<b>" + fmtDate(e.date) + "</b>" + esc(e.title);
+  dropPendingMeta();
 
   idbGet("audio", e.id).then(function(rec){
+    if(cur !== e) return;      // 기다리는 사이 다른 회차를 골랐다. 그쪽을 덮지 않는다
     if(curURL){ URL.revokeObjectURL(curURL); curURL = null; }
     if(rec && rec.blob){ curURL = URL.createObjectURL(rec.blob); audio.src = curURL; }
     else { audio.src = e.url; }
@@ -746,12 +778,12 @@ function play(e){
 
     var p = prog[e.id];
     var start = (p && !p.completed && p.position > 15) ? p.position : 0;
-    var once = function(){
-      audio.removeEventListener("loadedmetadata", once);
+    pendingMeta = function(){
+      dropPendingMeta();
       if(start > 0 && start < (audio.duration || e.secs) - 20) audio.currentTime = start;
-      audio.play().catch(function(){});
+      audio.play().catch(playBlocked);
     };
-    audio.addEventListener("loadedmetadata", once);
+    audio.addEventListener("loadedmetadata", pendingMeta);
     audio.load();
     setMeta(e);
     render();
