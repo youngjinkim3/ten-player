@@ -433,6 +433,12 @@ function moveTo(id, where){
   idbPut("shelf", {id:id, place:where, at:Date.now()});
   render();
 }
+// 손으로 "들을 회차" 에 붙잡아 둔 것을 풀어 준다. 안 풀면 끝까지 들어도 안 넘어간다.
+function unpin(id){
+  if(shelf[id] !== "queue") return;
+  delete shelf[id];
+  idbDel("shelf", id);
+}
 function setTab(t){
   tab = t;
   Array.prototype.forEach.call(document.querySelectorAll("[data-t]"), function(b){
@@ -726,8 +732,10 @@ function saveProg(force){
   var pos = audio.currentTime || 0;
   var done = dur > 0 && pos >= dur - 30;
   var rec = {id: cur.id, position: done ? 0 : pos, duration: dur, completed: done, at: now};
+  var first = done && !(prog[cur.id] && prog[cur.id].completed);
   prog[cur.id] = rec;
   idbPut("progress", rec);
+  if(first) unpin(cur.id);   // 다 들었으면 날짜 규칙대로 지난 회차 탭으로 돌려보낸다
   if(done && cfg.purge && saved[cur.id]) delAudio(cur.id);
 }
 
