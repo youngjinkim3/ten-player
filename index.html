@@ -293,6 +293,12 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
     </div>
     <div class="row">
       <div class="lbl">
+        <b>들은 자리 저장</b>
+        <small id="progTxt">확인하는 중</small>
+      </div>
+    </div>
+    <div class="row">
+      <div class="lbl">
         <b>저장 공간</b>
         <small id="useTxt">확인하는 중</small>
         <div class="meter"><i id="useBar" style="width:0%"></i></div>
@@ -353,11 +359,45 @@ function idbGet(store, key){
     catch(e){ res(null); }
   });
 }
+// put() 이 떨어진 것만으로는 디스크에 남았다고 할 수 없다. 트랜잭션이 커밋될 때까지 기다린다.
 function idbPut(store, val){
   return new Promise(function(res){
-    try{ var r = tx(store,"readwrite").put(val); r.onsuccess=function(){res(true)}; r.onerror=function(){res(false)}; }
-    catch(e){ res(false); }
+    try{
+      var t = DB.transaction(store, "readwrite");
+      t.objectStore(store).put(val);
+      t.oncomplete = function(){ res(true); };
+      t.onerror = t.onabort = function(){ res(false); };
+    }catch(e){ res(false); }
   });
+}
+
+// 브라우저가 백그라운드에서 연결을 끊으면 이후 쓰기가 전부 조용히 실패한다. 다시 연다.
+var reopening = null;
+function reopenDB(){
+  if(reopening) return reopening;
+  reopening = openDB().then(function(db){
+    try{ if(DB) DB.close(); }catch(e){}
+    DB = db; reopening = null; return true;
+  }).catch(function(){ reopening = null; return false; });
+  return reopening;
+}
+
+// 들은 자리는 localStorage 에도 같이 적는다. 동기 호출이라 IndexedDB 가 끊긴 뒤에도 남는다.
+var LS = "ten-prog-";
+function lsPut(rec){
+  try{ localStorage.setItem(LS + rec.id, JSON.stringify(rec)); }catch(e){}
+}
+function lsAll(){
+  var out = [];
+  try{
+    for(var i = 0; i < localStorage.length; i++){
+      var k = localStorage.key(i);
+      if(k && k.indexOf(LS) === 0){
+        try{ var v = JSON.parse(localStorage.getItem(k)); if(v && v.id) out.push(v); }catch(e){}
+      }
+    }
+  }catch(e){}
+  return out;
 }
 function idbDel(store, key){
   return new Promise(function(res){
@@ -647,8 +687,12 @@ function pump(){
       });
     })();
   }).then(function(blob){
-    return idbPut("audio", {id:id, blob:blob, size:blob.size, savedAt:Date.now()}).then(function(){
-      saved[id] = {size: blob.size};
+    return idbPut("audio", {id:id, blob:blob, size:blob.size, savedAt:Date.now()}).then(function(ok){
+      if(ok) saved[id] = {size: blob.size};
+      else {
+        $("#status").className = "err";
+        $("#status").textContent = "“" + e.title + "” 를 받긴 했지만 저장하지 못했습니다. 공간을 비우고 다시 받아 주세요.";
+      }
     });
   }).catch(function(err){
     if(err.name === "AbortError") return;
@@ -683,6 +727,7 @@ function delAudio(id){
 /* ---------- 재생 ---------- */
 var audio = $("#audio");
 var seeking = false, lastSave = 0;
+var lastOkSave = 0, saveFailed = false;   // 디스크에 마지막으로 남긴 시각과 직전 쓰기 결과
 
 function play(e){
   if(cur && cur.id === e.id){
@@ -730,13 +775,35 @@ function saveProg(force){
   lastSave = now;
   var dur = audio.duration || cur.secs || 0;
   var pos = audio.currentTime || 0;
+  // 음원 요소가 통째로 초기화되면 currentTime 이 0 으로 떨어진다. 그걸 진행으로 적으면 들은 자리를 날린다.
+  if(pos === 0 && audio.readyState === 0 && prog[cur.id] && prog[cur.id].position > 0) return;
   var done = dur > 0 && pos >= dur - 30;
   var rec = {id: cur.id, position: done ? 0 : pos, duration: dur, completed: done, at: now};
   var first = done && !(prog[cur.id] && prog[cur.id].completed);
   prog[cur.id] = rec;
-  idbPut("progress", rec);
+  lsPut(rec);                // 먼저 동기로 남긴다
+  putProg(rec);              // 그 다음 IndexedDB 에 넣고 커밋을 확인한다
   if(first) unpin(cur.id);   // 다 들었으면 날짜 규칙대로 지난 회차 탭으로 돌려보낸다
   if(done && cfg.purge && saved[cur.id]) delAudio(cur.id);
+}
+
+function putProg(rec){
+  idbPut("progress", rec).then(function(ok){
+    if(ok){ lastOkSave = rec.at; saveFailed = false; return; }
+    saveFailed = true;
+    return reopenDB().then(function(up){
+      if(!up) return;
+      return idbPut("progress", prog[rec.id] || rec).then(function(ok2){
+        if(ok2){ lastOkSave = Date.now(); saveFailed = false; }
+      });
+    });
+  });
+}
+
+// 잠든 사이에도 음원은 돌아간다. 깨자마자 지금 위치를 적어 빈 구간을 메운다.
+function onResume(){
+  if(cur) saveProg(true);
+  if(saveFailed) reopenDB();
 }
 
 audio.addEventListener("timeupdate", function(){
@@ -765,10 +832,25 @@ audio.addEventListener("error", function(){
   $("#status").textContent = "“" + cur.title + "” 를 재생하지 못했습니다. 받아둔 파일이 있으면 지우고 다시 받아 보세요.";
 });
 window.addEventListener("pagehide", function(){ saveProg(true); });
-document.addEventListener("visibilitychange", function(){ if(document.hidden) saveProg(true); });
+window.addEventListener("pageshow", onResume);
+document.addEventListener("visibilitychange", function(){
+  if(document.hidden) saveProg(true); else onResume();
+});
 
 /* ---------- 저장 공간 ---------- */
+function fmtAgo(t){
+  var s = Math.round((Date.now() - t) / 1000);
+  if(s < 60)    return s + "초 전";
+  if(s < 3600)  return Math.round(s/60) + "분 전";
+  if(s < 86400) return Math.round(s/3600) + "시간 전";
+  return Math.round(s/86400) + "일 전";
+}
 function updateUse(){
+  $("#progTxt").textContent = !lastOkSave
+    ? "이번에 연 뒤로 저장한 적이 없습니다."
+    : saveFailed
+      ? "브라우저 저장소 쓰기가 막혀 있습니다. 마지막으로 남긴 것은 " + fmtAgo(lastOkSave) + "이고, 지금은 보조 저장소에만 적고 있습니다."
+      : "마지막 저장 " + fmtAgo(lastOkSave) + ". 정상입니다.";
   var n = Object.keys(saved).length;
   var sum = Object.keys(saved).reduce(function(a,k){ return a + (saved[k].size||0); }, 0);
   $("#purgeTxt").textContent = "저장된 회차 " + n + "개 · " + fmtMB(sum);
@@ -860,6 +942,11 @@ openDB().then(function(db){
 }).then(function(r){
   r[0].forEach(function(a){ saved[a.id] = {size:a.size}; });
   r[1].forEach(function(p){ prog[p.id] = p; });
+  // IndexedDB 쓰기가 막혔던 구간은 localStorage 쪽이 더 나중이다. 둘 중 나중 것을 쓴다.
+  lsAll().forEach(function(p){
+    var old = prog[p.id];
+    if(!old || (p.at || 0) > (old.at || 0)) prog[p.id] = p;
+  });
   (r[3]||[]).forEach(function(x){ shelf[x.id] = x.place; });
   if(r[2]){
     cfg.auto  = r[2].auto  || 0;
