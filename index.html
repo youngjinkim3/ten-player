@@ -71,6 +71,22 @@ header p{margin:1px 0 0; font-size:12.5px; color:var(--dim); font-variant-numeri
 }
 .ghost:hover{color:var(--text); border-color:var(--dim)}
 
+/* 탭 */
+.tabs{
+  display:flex; gap:4px; padding:3px; margin-bottom:12px;
+  background:var(--panel); border:1px solid var(--line); border-radius:999px;
+}
+.tab{
+  flex:1 1 0; border-radius:999px; padding:9px 10px; font-size:13.5px; font-weight:600;
+  color:var(--dim); display:flex; align-items:center; justify-content:center; gap:6px;
+}
+.tab[aria-pressed="true"]{background:var(--panel-2); color:var(--text); box-shadow:inset 0 0 0 1px var(--line)}
+.cnt{
+  font-size:11.5px; font-weight:700; font-variant-numeric:tabular-nums;
+  color:var(--dim); background:var(--bg); border-radius:999px; padding:1px 7px;
+}
+.tab[aria-pressed="true"] .cnt{background:var(--accent); color:var(--accent-ink)}
+
 /* 거르개 */
 .bar{display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding-bottom:12px}
 .chips{display:flex; gap:6px; flex-wrap:wrap}
@@ -203,6 +219,11 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
     <button class="ghost" id="btnSet">설정</button>
   </header>
 
+  <nav class="tabs" id="tabs" aria-label="목록 구분">
+    <button class="tab" data-t="queue" aria-pressed="true">들을 회차 <span class="cnt" id="cQueue">0</span></button>
+    <button class="tab" data-t="past"  aria-pressed="false">지난 회차 <span class="cnt" id="cPast">0</span></button>
+  </nav>
+
   <div class="bar">
     <div class="chips" id="filters">
       <button class="chip-btn" data-f="all" aria-pressed="true">전체</button>
@@ -214,7 +235,7 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
   </div>
 
   <div id="status">회차를 불러오는 중입니다.</div>
-  <p id="note" style="font-size:12.5px;color:var(--dim);margin:-6px 2px 12px;line-height:1.5">SBS 가 내려받을 수 있게 열어둔 것은 최근 열흘치뿐입니다. 그 이전 회차는 저장은 안 되고 재생만 됩니다.</p>
+  <p id="note" style="font-size:12.5px;color:var(--dim);margin:-6px 2px 12px;line-height:1.5">9월 9일 회차가 맨 위이고 아래로 갈수록 최근입니다. 다 들은 회차는 지난 회차 탭으로 넘어갑니다. 내려받기는 SBS 가 열어둔 최근 열흘치만 됩니다.</p>
   <main id="list"></main>
   <button id="more" disabled>더 보기</button>
 </div>
@@ -304,18 +325,22 @@ var VOD_ID = "V2000009300";                 // 배성재의 텐
 var SHOW   = "배성재의 텐";
 var API    = "https://apis.sbs.co.kr/radio-api/podcast/podcast_list_json";
 var SIZE   = 20;                            // 한 번에 불러올 회차 수
+var CUTOFF = "20260909";                    // 여기부터 "들을 회차" 탭에 놓는다
+var CUTOFF_LABEL = "9월 9일";
 var DAYS   = ["일","월","화","수","목","금","토"];
 
 /* ---------- IndexedDB ---------- */
 var DB = null;
 function openDB(){
   return new Promise(function(res, rej){
-    var rq = indexedDB.open("ten-player", 1);
+    var rq = indexedDB.open("ten-player", 2);
     rq.onupgradeneeded = function(e){
       var db = e.target.result;
       if(!db.objectStoreNames.contains("audio"))    db.createObjectStore("audio",    {keyPath:"id"});
       if(!db.objectStoreNames.contains("progress")) db.createObjectStore("progress", {keyPath:"id"});
       if(!db.objectStoreNames.contains("settings")) db.createObjectStore("settings", {keyPath:"id"});
+      // 유저가 손으로 옮긴 회차. {id, place:"queue"|"past"}
+      if(!db.objectStoreNames.contains("shelf"))    db.createObjectStore("shelf",    {keyPath:"id"});
     };
     rq.onsuccess = function(){ res(rq.result); };
     rq.onerror   = function(){ rej(rq.error); };
@@ -354,6 +379,8 @@ var saved = {};          // id -> {size}
 var prog = {};           // id -> {position, duration, completed}
 var total = 0, pages = 0, loaded = 0;
 var filter = "all", query = "";
+var tab = "queue";       // 보고 있는 탭
+var shelf = {};          // id -> "queue"|"past". 유저가 손으로 옮긴 것만 들어간다
 var cur = null, curURL = null;
 var queue = [], busy = null, aborter = null;
 var gone = {};            // SBS 가 저장본을 내린 회차
@@ -391,6 +418,27 @@ function cleanTitle(t){
   s = s.replace(/^배성재의\s*텐\s*[-–—]\s*/, "");
   s = s.replace(/\s*[-–—]\s*\d{4}\.\s*\d{1,2}\.\s*\d{1,2}\.?\s*$/, "");
   return s.trim() || String(t||"").trim();
+}
+
+/* ---------- 탭 ---------- */
+// 유저가 옮긴 것이 먼저다. 그 다음은 날짜와 다 들었는지로 정한다.
+function place(e){
+  if(shelf[e.id]) return shelf[e.id];
+  if(e.date && e.date < CUTOFF) return "past";
+  var p = prog[e.id];
+  return (p && p.completed) ? "past" : "queue";
+}
+function moveTo(id, where){
+  shelf[id] = where;
+  idbPut("shelf", {id:id, place:where, at:Date.now()});
+  render();
+}
+function setTab(t){
+  tab = t;
+  Array.prototype.forEach.call(document.querySelectorAll("[data-t]"), function(b){
+    b.setAttribute("aria-pressed", String(b.dataset.t === tab));
+  });
+  render();
 }
 
 /* ---------- 목록 불러오기 ---------- */
@@ -445,11 +493,24 @@ function loadMore(){
     $("#more").textContent = (pages - loaded) < 1 ? "마지막 회차까지 다 불러왔습니다" : "더 보기";
     render();
     if(cfg.auto > 0) fillQueue();
+    return true;
   }).catch(function(err){
     $("#status").className = "err";
     $("#status").textContent = "회차를 불러오지 못했습니다 (" + err.message + "). 연결을 확인하고 다시 시도해 주세요.";
     $("#more").disabled = false;
+    return false;
   });
+}
+
+// "들을 회차" 탭은 9월 9일치까지 다 있어야 순서가 맞는다. 거기까지 먼저 당겨 온다.
+function loadToCutoff(){
+  var oldest = eps.length ? eps[eps.length-1].date : "99999999";
+  if(oldest <= CUTOFF || (total && (pages - loaded) < 1)) return Promise.resolve();
+  if(eps.length){
+    $("#status").className = "";
+    $("#status").textContent = CUTOFF_LABEL + " 회차까지 불러오는 중입니다 (" + eps.length + "회).";
+  }
+  return loadMore().then(function(ok){ return ok ? loadToCutoff() : undefined; });
 }
 
 /* ---------- 그리기 ---------- */
@@ -458,10 +519,13 @@ var SVG_OK   = '<svg viewBox="0 0 24 24"><path d="M9.6 16.2 5.4 12l-1.4 1.4 5.6 
 var SVG_STOP = '<svg viewBox="0 0 24 24"><path d="M7 7h10v10H7z"/></svg>';
 var SVG_PLAY = '<svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>';
 var SVG_PAUSE= '<svg viewBox="0 0 24 24"><path d="M7 5h3.5v14H7zm6.5 0H17v14h-3.5z"/></svg>';
+var SVG_SHELVE   = '<svg viewBox="0 0 24 24"><path d="M3 4h18v4H3V4zm1.5 5.5h15V19a1.5 1.5 0 0 1-1.5 1.5H6A1.5 1.5 0 0 1 4.5 19V9.5zM9 12h6v2H9v-2z"/></svg>';
+var SVG_UNSHELVE = '<svg viewBox="0 0 24 24"><path d="M12 2.8 18.2 9l-1.4 1.4-3.8-3.8V17h-2V6.6L7.2 10.4 5.8 9 12 2.8zM4 19.2h16v2H4v-2z"/></svg>';
 
 function visible(){
   var q = query.trim().toLowerCase();
-  return eps.filter(function(e){
+  var rows = eps.filter(function(e){
+    if(place(e) !== tab) return false;
     var p = prog[e.id];
     if(filter === "saved"   && !saved[e.id]) return false;
     if(filter === "unheard" && p && p.position > 30) return false;
@@ -469,14 +533,38 @@ function visible(){
     if(q && e.title.toLowerCase().indexOf(q) < 0 && e.date.indexOf(q) < 0) return false;
     return true;
   });
+  // eps 는 최신 순이다. 들을 회차는 뒤집어 9월 9일이 맨 위로 가게 한다.
+  if(tab === "queue") rows.reverse();
+  return rows;
+}
+
+function tabCounts(){
+  var c = {queue:0, past:0};
+  eps.forEach(function(e){ c[place(e)]++; });
+  $("#cQueue").textContent = c.queue;
+  $("#cPast").textContent  = c.past;
+}
+
+// 다 들은 뒤 이어서 틀 회차. 날짜가 더 나중이면서 아직 들을 회차에 남아 있는 첫 번째.
+function nextUp(e){
+  if(!e) return null;
+  for(var i = eps.indexOf(e) - 1; i >= 0; i--){
+    if(place(eps[i]) === "queue") return eps[i];
+  }
+  return null;
 }
 
 function render(){
   var list = $("#list");
+  tabCounts();
+  $("#more").style.display = (tab === "past") ? "" : "none";
   var rows = visible();
   if(!rows.length){
-    list.innerHTML = '<p style="color:var(--dim);font-size:13.5px;padding:18px 2px">' +
-      (eps.length ? "조건에 맞는 회차가 없습니다." : "") + "</p>";
+    var empty = "";
+    if(eps.length) empty = (tab === "queue" && filter === "all" && !query.trim())
+      ? CUTOFF_LABEL + " 이후 회차를 다 넘겼습니다. 지난 회차 탭에 있습니다."
+      : "조건에 맞는 회차가 없습니다.";
+    list.innerHTML = '<p style="color:var(--dim);font-size:13.5px;padding:18px 2px">' + empty + "</p>";
     return;
   }
   list.innerHTML = rows.map(function(e){
@@ -497,6 +585,10 @@ function render(){
     else if(e.savable)     dlBtn = '<button class="icon" data-dl="' + e.id + '" aria-label="내려받기" title="내려받기">' + SVG_DL + "</button>";
     else                   dlBtn = "";
 
+    var mvBtn = (tab === "queue")
+      ? '<button class="icon" data-shelve="' + e.id + '" aria-label="지난 회차로 넘기기" title="지난 회차로 넘기기">' + SVG_SHELVE + "</button>"
+      : '<button class="icon" data-unshelve="' + e.id + '" aria-label="들을 회차로 되돌리기" title="들을 회차로 되돌리기">' + SVG_UNSHELVE + "</button>";
+
     return '<article class="ep' + (cur && cur.id === e.id ? " on" : "") + '" data-id="' + e.id + '">' +
       '<div class="ep-main">' +
         '<div class="ep-meta"><time>' + fmtDate(e.date) + "</time>" +
@@ -509,7 +601,7 @@ function render(){
       '<div class="ep-act">' +
         '<button class="icon main" data-play="' + e.id + '" aria-label="재생">' +
           (cur && cur.id === e.id && !$("#audio").paused ? SVG_PAUSE : SVG_PLAY) + "</button>" +
-        dlBtn +
+        dlBtn + mvBtn +
       "</div></article>";
   }).join("");
 }
@@ -651,10 +743,13 @@ audio.addEventListener("timeupdate", function(){
 audio.addEventListener("play",  function(){ $("#pIcon").setAttribute("d","M7 5h3.5v14H7zm6.5 0H17v14h-3.5z"); render(); });
 audio.addEventListener("pause", function(){ $("#pIcon").setAttribute("d","M8 5v14l11-7z"); saveProg(true); render(); });
 audio.addEventListener("ended", function(){
-  saveProg(true);
-  var i = eps.findIndex(function(x){ return cur && x.id === cur.id; });
-  if(i > 0) play(eps[i-1]);   // 목록이 최신 순이므로 바로 위가 다음 회차
-  else render();
+  var done = cur;
+  saveProg(true);              // completed 가 서면 그 회차는 지난 회차 탭으로 넘어간다
+  var nx = nextUp(done);
+  if(nx){
+    if(place(nx) !== tab) setTab(place(nx));
+    play(nx);
+  } else render();
 });
 audio.addEventListener("error", function(){
   if(!cur) return;
@@ -685,7 +780,7 @@ function saveCfg(){ idbPut("settings", {id:"app", auto:cfg.auto, purge:cfg.purge
 
 /* ---------- 이벤트 ---------- */
 document.addEventListener("click", function(ev){
-  var t = ev.target.closest("[data-play],[data-dl],[data-stop],[data-del],[data-f]");
+  var t = ev.target.closest("[data-play],[data-dl],[data-stop],[data-del],[data-f],[data-t],[data-shelve],[data-unshelve]");
   if(!t) return;
   if(t.dataset.play){ var e = byId[t.dataset.play]; if(e) play(e); }
   else if(t.dataset.dl){ var id = t.dataset.dl;
@@ -693,6 +788,9 @@ document.addEventListener("click", function(ev){
     render(); pump(); }
   else if(t.dataset.stop){ stopDL(t.dataset.stop); }
   else if(t.dataset.del){ delAudio(t.dataset.del); }
+  else if(t.dataset.shelve){ moveTo(t.dataset.shelve, "past"); }
+  else if(t.dataset.unshelve){ moveTo(t.dataset.unshelve, "queue"); }
+  else if(t.dataset.t){ setTab(t.dataset.t); }
   else if(t.dataset.f){
     filter = t.dataset.f;
     Array.prototype.forEach.call(document.querySelectorAll("[data-f]"), function(b){
@@ -750,10 +848,11 @@ if("mediaSession" in navigator){
 /* ---------- 시작 ---------- */
 openDB().then(function(db){
   DB = db;
-  return Promise.all([idbAll("audio"), idbAll("progress"), idbGet("settings","app")]);
+  return Promise.all([idbAll("audio"), idbAll("progress"), idbGet("settings","app"), idbAll("shelf")]);
 }).then(function(r){
   r[0].forEach(function(a){ saved[a.id] = {size:a.size}; });
   r[1].forEach(function(p){ prog[p.id] = p; });
+  (r[3]||[]).forEach(function(x){ shelf[x.id] = x.place; });
   if(r[2]){
     cfg.auto  = r[2].auto  || 0;
     cfg.purge = !!r[2].purge;
@@ -766,7 +865,7 @@ openDB().then(function(db){
   $("#status").className = "err";
   $("#status").textContent = "브라우저 저장소를 열지 못했습니다. 시크릿 창이라면 일반 창에서 열어 주세요.";
 }).then(function(){
-  return loadMore();
+  return loadToCutoff();
 });
 
 if("serviceWorker" in navigator){
